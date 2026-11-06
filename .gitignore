@@ -1,3 +1,16 @@
 
 # Community attachment zips built by publish-all.ps1 never get committed
 *.zip
+
+# Credentials - never commit (each package also has its own .gitignore; this is the backstop)
+secrets.py
+config.py
+password.py
+*_secrets.py
+github_token.txt
+*.sde
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
