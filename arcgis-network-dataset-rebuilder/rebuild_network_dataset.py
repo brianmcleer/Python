@@ -1,6 +1,6 @@
 """
 Script Name: rebuild_network_dataset.py
-Version: 1.0.0
+Version: 2.0.0
 License: Apache-2.0
 
 Description:
@@ -8,22 +8,24 @@ Description:
     network dataset used for routing (ArcGIS Network Analyst). Each run:
 
         1. Optionally refreshes the network source feature classes from
-           a production database (DeleteRows + Append with automatic
-           field mapping, inside an edit session, versioned-data safe)
+           a production database. Source and target are compared with
+           search cursors and only the rows that changed are deleted or
+           inserted, inside one edit session. No truncate, no Append.
         2. Adds required network attribute fields if missing
            (functional class, speed, restrictions, hierarchy, travel
            time, time zone)
-        3. Populates functional classification from your road CLASS
-           field, plus ROAD_CLASS, HIERARCHY, and mode restrictions
-        4. Calculates directional travel times (FT_Minutes/TF_Minutes)
-           from geometry length and speed, honoring ONE_WAY values and
-           optionally applying hierarchy time penalties so routes avoid
-           cutting through residential streets (Google-Maps-like
-           behavior)
-        5. Creates the TimeZones table required to publish routing
+        3. Fills every calculated centerline field in ONE pass:
+           defaults, functional class from your road CLASS field,
+           ROAD_CLASS, HIERARCHY, mode restrictions and directional
+           travel times (FT_Minutes/TF_Minutes) from geometry length
+           and speed, honoring ONE_WAY values and optionally applying
+           hierarchy time penalties so routes avoid cutting through
+           residential streets. A row is only written when a value
+           actually changes.
+        4. Creates the TimeZones table required to publish routing
            services to ArcGIS Enterprise Portal
-        6. Rebuilds the network dataset (arcpy.na.BuildNetwork)
-        7. Optionally compresses the geodatabase to manage version
+        5. Rebuilds the network dataset (arcpy.na.BuildNetwork)
+        6. Optionally compresses the geodatabase to manage version
            state lineage
 
     Everything is driven by the CONFIGURATION section below. Optional
@@ -31,12 +33,25 @@ Description:
     are skipped cleanly when not configured.
 
 Hard-won notes baked into this script:
-    - TruncateTable is not supported on versioned tables; the refresh
-      uses DeleteRows inside an edit session instead
+    - Versioned tables do not support TruncateTable, and Append inside
+      an edit session can fail with ERROR 160250 ("cannot be updated
+      outside an edit session"). We hit it from the ArcGIS Pro Python
+      window. The refresh uses data access cursors inside an explicit
+      edit session instead.
+    - Deleting and reloading every row is slow on a network source
+      (minutes for about 15,000 lines). Comparing first and touching
+      only the changed rows takes seconds and leaves unchanged rows,
+      and their calculated fields, alone.
+    - An enterprise geodatabase keeps a double to 8 decimal places. A
+      freshly calculated travel time never matches the stored value
+      exactly, so an exact comparison rewrites most rows on every run.
+      Values are compared to 7 decimal places.
     - Network dataset feature classes require edit sessions for updates
       regardless of versioning
-    - Field mapping is built from the intersection of source and target
-      schemas, so the target's extra routing fields survive the refresh
+    - Only fields found in both source and target are compared, so the
+      target's extra routing fields survive the refresh
+    - The refresh is refused when the source has 0 rows or fewer than
+      half the rows in the target. The target is left untouched.
     - A TimeZones table with an MSTIMEZONE field is required to
       register the network dataset with Portal routing services
     - Compress after the build keeps the version state lineage from
@@ -57,11 +72,24 @@ Usage:
     2. Run manually once and review the calculated values in Pro
     3. Manually adjust SPEED_LIMIT for known roads and HEIGHT_LIMIT_FT
        for bridges with clearance restrictions
-    4. Schedule it (monthly works well); exit code is nonzero on
-       failure, and optional email notification includes the log path
+    4. Schedule it (monthly works well) with the ArcGIS Pro python.exe;
+       exit code is nonzero on failure, and optional email notification
+       includes the log path
+
+Changelog:
+    - v1.0.0: Initial public version.
+    - v2.0.0: Faster and safer. The refresh compares source and target
+      and changes only the rows that differ (was DeleteRows + Append).
+      All centerline fields are filled in one cursor pass and rows are
+      written only when a value changes (was a separate full pass for
+      each step). Edit
+      sessions use an explicit start, commit and rollback pattern and
+      log each one. The refresh refuses an empty or half-empty source.
+      The log says which fields changed and why rows were replaced.
 """
 
 import arcpy
+import contextlib
 import os
 import sys
 import logging
@@ -195,6 +223,60 @@ def get_workspace(fc):
 
     # Fallback: return the immediate parent
     return desc.path
+
+
+@contextlib.contextmanager
+def edit_session(fc):
+    """
+    Standard edit session for one feature class. Commits when the block ends
+    cleanly. On any error the operation is aborted, nothing is saved, and the
+    error is raised again.
+    """
+    workspace = get_workspace(fc)
+    versioned = bool(getattr(arcpy.Describe(fc), "isVersioned", False))
+    log.info(f"    Workspace: {workspace}")
+    log.info(f"    Versioned: {versioned}")
+    editor = arcpy.da.Editor(workspace)
+    edit_started = False
+    operation_started = False
+    try:
+        editor.startEditing(with_undo=False, multiuser_mode=versioned)
+        edit_started = True
+        editor.startOperation()
+        operation_started = True
+        log.info("    Edit session started")
+        yield
+        editor.stopOperation()
+        operation_started = False
+        editor.stopEditing(save_changes=True)
+        edit_started = False
+        log.info("    Edit session committed")
+    except Exception:
+        try:
+            if operation_started:
+                editor.abortOperation()
+            if edit_started:
+                editor.stopEditing(save_changes=False)
+            log.error("    Edit session rolled back, nothing was saved")
+        except Exception as rollback_error:
+            log.error(f"    Rollback did not finish cleanly: {rollback_error}")
+        raise
+
+
+def values_differ(old, new):
+    """True when a stored value needs to be rewritten."""
+    if old is None or new is None:
+        return old is not new
+    if isinstance(old, float) or isinstance(new, float):
+        # An enterprise geodatabase keeps a double to 8 decimal places
+        return abs(old - new) > 1e-7 * max(1.0, abs(old), abs(new))
+    return old != new
+
+
+def log_changed_fields(changed):
+    """Logs how many rows changed in each field, biggest first."""
+    for name, count in sorted(changed.items(), key=lambda item: -item[1]):
+        log.info(f"      {name}: {count:,}")
 
 
 # =============================================================================
@@ -439,524 +521,247 @@ def add_fields_if_not_exist(fc, fields):
     return fields_added, fields_skipped
 
 
-def set_default_values(fc, fields):
-    """Set default values for newly added fields."""
-    log.info(f"Setting default values for: {os.path.basename(fc)}")
+ROAD_CLASS_MAP = {
+    1: "Interstate/US Highway",
+    2: "State Highway",
+    3: "Major Arterial",
+    4: "Minor Arterial",
+    5: "Local Road"
+}
 
-    total_updates = 0
-
-    for field_def in fields:
-        if len(field_def) > 4 and field_def[4] is not None:
-            field_name = field_def[0]
-            default_value = field_def[4]
-
-            log.info(f"  Processing field: {field_name} (default: {default_value})")
-
-            # Only update NULL values
-            where_clause = f"{field_name} IS NULL"
-
-            try:
-                with arcpy.da.UpdateCursor(fc, [field_name], where_clause) as cursor:
-                    count = 0
-                    for row in cursor:
-                        row[0] = default_value
-                        cursor.updateRow(row)
-                        count += 1
-
-                        if count % 5000 == 0:
-                            log.info(f"    Processed {count:,} NULL records...")
-
-                    log.info(f"    Updated {count:,} records with default value")
-                    total_updates += count
-
-            except Exception as e:
-                log.error(f"    Error setting default for {field_name}: {str(e)}")
-                raise
-
-    log.info(f"  Default value assignment complete - Total updates: {total_updates:,}")
-    return total_updates
+# Travel time multipliers by FUNC_CLASS. Local roads cost more so routes stay
+# on arterials when they can.
+HIERARCHY_MULTIPLIERS = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.1, 5: 1.5}
 
 
-def calculate_travel_time(fc, speed_field="SPEED_LIMIT", default_speed=25, apply_hierarchy_penalty=False):
+def one_way_times(travel_time, one_way):
+    """Returns (FT_Minutes, TF_Minutes, kind) for a ONE_WAY value."""
+    one_way = one_way.upper() if one_way else ""
+    if one_way in ("FT", "F"):
+        return travel_time, -1, 'ft_only'
+    if one_way in ("TF", "T"):
+        return -1, travel_time, 'tf_only'
+    if one_way == "N":
+        return -1, -1, 'no_travel'
+    return travel_time, travel_time, 'bidirectional'
+
+
+def log_time_stats(stats):
+    log.info(f"    Total records processed: {stats['total']:,}")
+    log.info(f"    Records written (a value changed): {stats['written']:,}")
+    log.info(f"    Bidirectional roads: {stats['bidirectional']:,}")
+    log.info(f"    FT-only (one-way): {stats['ft_only']:,}")
+    log.info(f"    TF-only (one-way): {stats['tf_only']:,}")
+    log.info(f"    No travel allowed: {stats['no_travel']:,}")
+    log.info(f"    Records with NULL/zero speed (used default): {stats['null_speed']:,}")
+    if stats['total'] > 0:
+        log.info(f"    Min travel time: {stats['min_time']:.4f} minutes")
+        log.info(f"    Max travel time: {stats['max_time']:.4f} minutes")
+        log.info(f"    Avg travel time: {stats['total_time'] / stats['total']:.4f} minutes")
+
+
+def new_time_stats():
+    return {'total': 0, 'written': 0, 'bidirectional': 0, 'ft_only': 0,
+            'tf_only': 0, 'no_travel': 0, 'null_speed': 0,
+            'min_time': float('inf'), 'max_time': 0, 'total_time': 0}
+
+
+def calculate_travel_time(fc, speed_field="SPEED_LIMIT", default_speed=25):
     """
-    Calculate FT_Minutes and TF_Minutes from shape length and speed limit.
+    Calculate FT_Minutes and TF_Minutes from shape length and speed (driveways).
 
     Formula: Minutes = (Length in meters / 1609.34) / Speed(mph) * 60
-
-    For bidirectional roads (no one-way), FT and TF will be the same.
-    For one-way roads, the restricted direction gets a high value (9999).
-
-    If apply_hierarchy_penalty is True, applies time multipliers based on FUNC_CLASS:
-    - FUNC_CLASS 1-2 (Highways): 1.0x (no penalty)
-    - FUNC_CLASS 3 (Major Arterial): 1.0x (no penalty)
-    - FUNC_CLASS 4 (Minor Arterial/Collector): 1.1x (slight penalty)
-    - FUNC_CLASS 5 (Local/Residential): 1.5x (significant penalty)
-
-    This discourages routing through residential neighborhoods when arterials are available.
+    One-way lines get -1 in the closed direction. A row is only written when a
+    value changes.
     """
     log.info(f"Calculating travel time fields for: {os.path.basename(fc)}")
     log.info(f"  Speed field: {speed_field}")
     log.info(f"  Default speed: {default_speed} mph")
-    log.info(f"  Hierarchy penalty: {'Enabled' if apply_hierarchy_penalty else 'Disabled'}")
 
-    # Check if ONE_WAY field exists
-    existing_fields = [f.name.upper() for f in arcpy.ListFields(fc)]
-    has_oneway = "ONE_WAY" in existing_fields
-    has_func_class = "FUNC_CLASS" in existing_fields
-
+    has_oneway = "ONE_WAY" in [f.name.upper() for f in arcpy.ListFields(fc)]
     log.info(f"  ONE_WAY field present: {has_oneway}")
-
-    if apply_hierarchy_penalty and not has_func_class:
-        log.warning(f"  FUNC_CLASS field not found - hierarchy penalty will not be applied")
-        apply_hierarchy_penalty = False
-
-    # Hierarchy penalty multipliers - discourages local roads
-    hierarchy_multipliers = {
-        1: 1.0,   # Interstate/US Highway - no penalty
-        2: 1.0,   # State Highway - no penalty
-        3: 1.0,   # Major Arterial - no penalty
-        4: 1.1,   # Minor Arterial/Collector - slight penalty
-        5: 1.5,   # Local/Residential - significant penalty
-    }
-
-    if apply_hierarchy_penalty:
-        log.info(f"  Hierarchy multipliers: {hierarchy_multipliers}")
-
-    fields_to_update = ["SHAPE@LENGTH", speed_field, "FT_Minutes", "TF_Minutes"]
+    fields = ["SHAPE@LENGTH", speed_field, "FT_Minutes", "TF_Minutes"]
     if has_oneway:
-        fields_to_update.append("ONE_WAY")
-    if apply_hierarchy_penalty:
-        fields_to_update.append("FUNC_CLASS")
+        fields.append("ONE_WAY")
 
-    log.info(f"  Fields being processed: {', '.join(fields_to_update)}")
-
-    # Statistics tracking
-    stats = {
-        'total': 0,
-        'bidirectional': 0,
-        'ft_only': 0,
-        'tf_only': 0,
-        'no_travel': 0,
-        'null_speed': 0,
-        'min_time': float('inf'),
-        'max_time': 0,
-        'total_time': 0,
-        'penalized': {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-    }
-
-    try:
-        with arcpy.da.UpdateCursor(fc, fields_to_update) as cursor:
-            for row in cursor:
-                shape_length = row[0]  # In meters (based on your SR)
-                speed = row[1] if row[1] and row[1] > 0 else default_speed
-
-                if row[1] is None or row[1] <= 0:
-                    stats['null_speed'] += 1
-
-                # Convert meters to miles, then calculate time
-                # Minutes = (meters / 1609.34) / mph * 60
-                length_miles = shape_length / 1609.34
-                travel_time = (length_miles / speed) * 60
-
-                # Apply hierarchy penalty if enabled
-                if apply_hierarchy_penalty:
-                    # Get FUNC_CLASS - it's the last field in our list
-                    func_class_idx = len(fields_to_update) - 1
-                    func_class = row[func_class_idx] if row[func_class_idx] else 5
-                    multiplier = hierarchy_multipliers.get(func_class, 1.5)
-                    travel_time = travel_time * multiplier
-                    stats['penalized'][func_class] = stats['penalized'].get(func_class, 0) + 1
-
-                # Track stats
-                stats['min_time'] = min(stats['min_time'], travel_time)
-                stats['max_time'] = max(stats['max_time'], travel_time)
-                stats['total_time'] += travel_time
-
-                if has_oneway:
-                    one_way_idx = 4
-                    one_way = row[one_way_idx].upper() if row[one_way_idx] else ""
-
-                    if one_way in ("FT", "F"):
-                        # From-To only - restrict To-From
-                        row[2] = travel_time  # FT_Minutes
-                        row[3] = -1  # TF_Minutes (restricted)
-                        stats['ft_only'] += 1
-                    elif one_way in ("TF", "T"):
-                        # To-From only - restrict From-To
-                        row[2] = -1  # FT_Minutes (restricted)
-                        row[3] = travel_time  # TF_Minutes
-                        stats['tf_only'] += 1
-                    elif one_way == "N":
-                        # No travel allowed
-                        row[2] = -1
-                        row[3] = -1
-                        stats['no_travel'] += 1
-                    else:
-                        # Bidirectional
-                        row[2] = travel_time
-                        row[3] = travel_time
-                        stats['bidirectional'] += 1
-                else:
-                    # No one-way field, assume bidirectional
-                    row[2] = travel_time
-                    row[3] = travel_time
-                    stats['bidirectional'] += 1
-
+    stats = new_time_stats()
+    changed = {}
+    with arcpy.da.UpdateCursor(fc, fields) as cursor:
+        for row in cursor:
+            speed = row[1] if row[1] and row[1] > 0 else default_speed
+            if row[1] is None or row[1] <= 0:
+                stats['null_speed'] += 1
+            travel_time = ((row[0] / 1609.34) / speed) * 60
+            stats['min_time'] = min(stats['min_time'], travel_time)
+            stats['max_time'] = max(stats['max_time'], travel_time)
+            stats['total_time'] += travel_time
+            ft, tf, kind = one_way_times(travel_time, row[4] if has_oneway else None)
+            stats[kind] += 1
+            stats['total'] += 1
+            ft_changed = values_differ(row[2], ft)
+            tf_changed = values_differ(row[3], tf)
+            if ft_changed or tf_changed:
+                if ft_changed:
+                    changed["FT_Minutes"] = changed.get("FT_Minutes", 0) + 1
+                if tf_changed:
+                    changed["TF_Minutes"] = changed.get("TF_Minutes", 0) + 1
+                row[2], row[3] = ft, tf
                 cursor.updateRow(row)
-                stats['total'] += 1
+                stats['written'] += 1
 
-                if stats['total'] % 10000 == 0:
-                    log.info(f"    Processed {stats['total']:,} records...")
-
-        # Log statistics
-        log.info(f"  Travel time calculation complete")
-        log.info(f"    Total records processed: {stats['total']:,}")
-        log.info(f"    Bidirectional roads: {stats['bidirectional']:,}")
-        log.info(f"    FT-only (one-way): {stats['ft_only']:,}")
-        log.info(f"    TF-only (one-way): {stats['tf_only']:,}")
-        log.info(f"    No travel allowed: {stats['no_travel']:,}")
-        log.info(f"    Records with NULL/zero speed (used default): {stats['null_speed']:,}")
-
-        if stats['total'] > 0:
-            avg_time = stats['total_time'] / stats['total']
-            log.info(f"    Min travel time: {stats['min_time']:.4f} minutes")
-            log.info(f"    Max travel time: {stats['max_time']:.4f} minutes")
-            log.info(f"    Avg travel time: {avg_time:.4f} minutes")
-
-        # Log hierarchy penalty distribution if enabled
-        if apply_hierarchy_penalty:
-            log.info(f"  Hierarchy penalty applied:")
-            penalty_labels = {
-                1: "FUNC_CLASS 1 (Highway) - 1.0x",
-                2: "FUNC_CLASS 2 (State Hwy) - 1.0x",
-                3: "FUNC_CLASS 3 (Major Arterial) - 1.0x",
-                4: "FUNC_CLASS 4 (Minor Arterial) - 1.1x",
-                5: "FUNC_CLASS 5 (Local) - 1.5x"
-            }
-            for fc_val, cnt in sorted(stats['penalized'].items()):
-                if cnt > 0:
-                    label = penalty_labels.get(fc_val, f"FUNC_CLASS {fc_val}")
-                    log.info(f"    {label}: {cnt:,} records")
-
-        return stats
-
-    except Exception as e:
-        log.error(f"  Error calculating travel time: {str(e)}")
-        raise
+    log.info("  Travel time calculation complete")
+    log_time_stats(stats)
+    log_changed_fields(changed)
+    return stats
 
 
-def populate_func_class_from_class(fc, class_field="CLASS"):
+def calculate_centerline_fields(fc):
     """
-    Populate FUNC_CLASS based on road CLASS field.
-    Uses the road classification to determine functional class and hierarchy.
+    Fills every calculated centerline field in one pass. The result is the same
+    as the old step by step order:
+      1. Defaults for NULL values (NEW_FIELDS)
+      2. FUNC_CLASS from your road class field (CLASS_FIELD, FUNC_CLASS_MAP)
+      3. ROAD_CLASS and HIERARCHY from FUNC_CLASS
+      4. Restriction fields from FUNC_CLASS
+      5. FT_Minutes and TF_Minutes from length, SPEED_LIMIT and the optional
+         FUNC_CLASS penalty, with -1 in the closed direction of one-way streets
+    A row is only written when a value changes.
     """
-    log.info(f"Populating FUNC_CLASS from road class for: {os.path.basename(fc)}")
-    log.info(f"  Source field: {class_field}")
+    log.info(f"Calculating centerline fields for: {os.path.basename(fc)}")
+    existing = [f.name.upper() for f in arcpy.ListFields(fc)]
+    has_class = CLASS_FIELD.upper() in existing
+    has_oneway = "ONE_WAY" in existing
+    log.info(f"  {CLASS_FIELD} field present: {has_class}")
+    log.info(f"  Hierarchy penalty: {'Enabled' if APPLY_HIERARCHY_PENALTY else 'Disabled'}")
+    log.info(f"  ONE_WAY field present: {has_oneway}")
+    log.info(f"  Default speed: {DEFAULT_SPEED} mph")
+    log.info(f"  Hierarchy multipliers: {HIERARCHY_MULTIPLIERS}")
+    if not has_class:
+        log.warning(f"  {CLASS_FIELD} field not found - FUNC_CLASS is left as it is")
 
-    func_class_map = FUNC_CLASS_MAP
+    defaults = {d[0]: d[4] for d in NEW_FIELDS if len(d) > 4 and d[4] is not None}
+    out = ["FUNC_CLASS", "SPEED_LIMIT", "PAVED", "AR_PEDEST", "AR_AUTO", "AR_BUS",
+           "AR_EMERGENCY", "ROAD_CLASS", "HIERARCHY", "TimeZoneID",
+           "FT_Minutes", "TF_Minutes"]
+    fields = ["SHAPE@LENGTH"] + out
+    if has_class:
+        fields.append(CLASS_FIELD)
+    if has_oneway:
+        fields.append("ONE_WAY")
+    at = {name: i for i, name in enumerate(fields)}
 
-    log.info(f"  Functional class mapping loaded with {len(func_class_map)} road classes")
-
-    existing_fields = [f.name.upper() for f in arcpy.ListFields(fc)]
-    if class_field.upper() not in existing_fields:
-        log.warning(f"  {class_field} field not found - skipping FUNC_CLASS population")
-        log.info(f"  Available fields: {', '.join(sorted(existing_fields))}")
-        return 0
-
-    # Track statistics
+    stats = new_time_stats()
+    changed = {}
     class_counts = {}
+    func_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+    no_pedestrian = 0
 
-    try:
-        with arcpy.da.UpdateCursor(fc, [class_field, "FUNC_CLASS"]) as cursor:
-            count = 0
-            for row in cursor:
-                road_class = row[0].upper().strip() if row[0] else ""
+    with arcpy.da.UpdateCursor(fc, fields) as cursor:
+        for row in cursor:
+            new = {name: row[at[name]] for name in out}
 
-                # Track class distribution
-                if road_class not in class_counts:
-                    class_counts[road_class] = 0
-                class_counts[road_class] += 1
+            # 1. Defaults
+            for name, default in defaults.items():
+                if name in new and new[name] is None:
+                    new[name] = default
 
-                # Look up functional class, default to 5 (local)
-                func_class = func_class_map.get(road_class, 5)
-                row[1] = func_class
+            # 2. FUNC_CLASS
+            if has_class:
+                road_class = row[at[CLASS_FIELD]]
+                road_class = road_class.upper().strip() if road_class else ""
+                class_counts[road_class] = class_counts.get(road_class, 0) + 1
+                new["FUNC_CLASS"] = FUNC_CLASS_MAP.get(road_class, 5)
+            func_class = new["FUNC_CLASS"] if new["FUNC_CLASS"] else 5
+            func_counts[func_class] = func_counts.get(func_class, 0) + 1
+
+            # 3. ROAD_CLASS and HIERARCHY
+            new["ROAD_CLASS"] = ROAD_CLASS_MAP.get(func_class, "Local Road")
+            new["HIERARCHY"] = func_class
+
+            # 4. Restrictions
+            if func_class in (1, 2):
+                new["AR_PEDEST"] = "N"
+                no_pedestrian += 1
+            else:
+                new["AR_PEDEST"] = "Y"
+            new["AR_AUTO"] = "Y"
+            new["AR_BUS"] = "Y"
+            new["AR_EMERGENCY"] = "N"
+
+            # 5. Travel time
+            speed = new["SPEED_LIMIT"]
+            if speed is None or speed <= 0:
+                stats['null_speed'] += 1
+                speed = DEFAULT_SPEED
+            travel_time = ((row[0] / 1609.34) / speed) * 60
+            if APPLY_HIERARCHY_PENALTY:
+                travel_time *= HIERARCHY_MULTIPLIERS.get(func_class, 1.5)
+            stats['min_time'] = min(stats['min_time'], travel_time)
+            stats['max_time'] = max(stats['max_time'], travel_time)
+            stats['total_time'] += travel_time
+            new["FT_Minutes"], new["TF_Minutes"], kind = one_way_times(
+                travel_time, row[at["ONE_WAY"]] if has_oneway else None)
+            stats[kind] += 1
+            stats['total'] += 1
+
+            differs = [name for name in out if values_differ(row[at[name]], new[name])]
+            if differs:
+                for name in differs:
+                    changed[name] = changed.get(name, 0) + 1
+                for name in out:
+                    row[at[name]] = new[name]
                 cursor.updateRow(row)
-                count += 1
+                stats['written'] += 1
 
-                if count % 10000 == 0:
-                    log.info(f"    Processed {count:,} records...")
-
-        log.info(f"  FUNC_CLASS population complete - Updated {count:,} records")
-
-        # Log class distribution
-        log.info(f"  Road class distribution:")
-        for road_class, cnt in sorted(class_counts.items(), key=lambda x: -x[1])[:15]:
-            display_class = road_class if road_class else "(empty)"
-            fc_value = func_class_map.get(road_class, 5)
-            log.info(f"    {display_class}: {cnt:,} records -> FUNC_CLASS {fc_value}")
-
-        if len(class_counts) > 15:
-            log.info(f"    ... and {len(class_counts) - 15} more road classes")
-
-        return count
-
-    except Exception as e:
-        log.error(f"  Error populating FUNC_CLASS: {str(e)}")
-        raise
-
-
-def populate_road_class(fc):
-    """Populate ROAD_CLASS based on FUNC_CLASS."""
-    log.info(f"Populating ROAD_CLASS from FUNC_CLASS for: {os.path.basename(fc)}")
-
-    road_class_map = {
-        1: "Interstate/US Highway",
-        2: "State Highway",
-        3: "Major Arterial",
-        4: "Minor Arterial",
-        5: "Local Road"
-    }
-
-    log.info(f"  Road class mapping: {road_class_map}")
-
-    # Track statistics
-    class_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-
-    try:
-        with arcpy.da.UpdateCursor(fc, ["FUNC_CLASS", "ROAD_CLASS"]) as cursor:
-            count = 0
-            for row in cursor:
-                func_class = row[0] if row[0] else 5
-                road_class = road_class_map.get(func_class, "Local Road")
-                row[1] = road_class
-                cursor.updateRow(row)
-
-                class_counts[func_class] = class_counts.get(func_class, 0) + 1
-                count += 1
-
-                if count % 10000 == 0:
-                    log.info(f"    Processed {count:,} records...")
-
-        log.info(f"  ROAD_CLASS population complete - Updated {count:,} records")
-
-        # Log distribution
-        log.info(f"  Road class distribution:")
-        for fc_val, cnt in sorted(class_counts.items()):
-            if cnt > 0:
-                rc_name = road_class_map.get(fc_val, "Unknown")
-                pct = (cnt / count * 100) if count > 0 else 0
-                log.info(f"    FUNC_CLASS {fc_val} ({rc_name}): {cnt:,} records ({pct:.1f}%)")
-
-        return count
-
-    except Exception as e:
-        log.error(f"  Error populating ROAD_CLASS: {str(e)}")
-        raise
-
-
-def populate_hierarchy(fc):
-    """
-    Populate HIERARCHY field based on FUNC_CLASS for network dataset routing.
-
-    Hierarchy values determine road preference during routing:
-    - Lower values = preferred roads (highways, arterials)
-    - Higher values = less preferred (local residential streets)
-
-    This helps Network Analyst keep routes on major roads unless
-    local roads are truly necessary to reach the destination.
-    """
-    log.info(f"Populating HIERARCHY from FUNC_CLASS for: {os.path.basename(fc)}")
-
-    # Direct mapping: FUNC_CLASS -> HIERARCHY (1:1 for our classification)
-    # 1 = Interstate/US Highway (most preferred)
-    # 2 = State Highway
-    # 3 = Major Arterial
-    # 4 = Minor Arterial
-    # 5 = Local Road (least preferred)
-
-    hierarchy_counts = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-
-    try:
-        with arcpy.da.UpdateCursor(fc, ["FUNC_CLASS", "HIERARCHY"]) as cursor:
-            count = 0
-            for row in cursor:
-                func_class = row[0] if row[0] else 5
-                # Direct mapping - FUNC_CLASS equals HIERARCHY
-                row[1] = func_class
-                cursor.updateRow(row)
-
-                hierarchy_counts[func_class] = hierarchy_counts.get(func_class, 0) + 1
-                count += 1
-
-                if count % 10000 == 0:
-                    log.info(f"    Processed {count:,} records...")
-
-        log.info(f"  HIERARCHY population complete - Updated {count:,} records")
-
-        # Log distribution
-        hierarchy_labels = {
-            1: "Primary (Interstate/US Hwy)",
-            2: "Secondary (State Hwy)",
-            3: "Tertiary (Major Arterial)",
-            4: "Quaternary (Minor Arterial)",
-            5: "Local (Residential)"
-        }
-        log.info(f"  Hierarchy distribution:")
-        for h_val, cnt in sorted(hierarchy_counts.items()):
-            if cnt > 0:
-                h_label = hierarchy_labels.get(h_val, "Unknown")
-                pct = (cnt / count * 100) if count > 0 else 0
-                log.info(f"    Hierarchy {h_val} ({h_label}): {cnt:,} records ({pct:.1f}%)")
-
-        return count
-
-    except Exception as e:
-        log.error(f"  Error populating HIERARCHY: {str(e)}")
-        raise
-
-
-def populate_restrictions_from_func_class(fc):
-    """
-    Set restriction fields based on functional classification.
-    - Interstates: No pedestrians
-    - Local roads: May restrict large buses on narrow streets
-    """
-    log.info(f"Populating restriction fields based on FUNC_CLASS for: {os.path.basename(fc)}")
-
-    fields = ["FUNC_CLASS", "AR_PEDEST", "AR_AUTO", "AR_BUS", "AR_EMERGENCY"]
-
-    # Track statistics
-    stats = {
-        'total': 0,
-        'no_pedestrian': 0,
-        'all_allowed': 0
-    }
-
-    try:
-        with arcpy.da.UpdateCursor(fc, fields) as cursor:
-            for row in cursor:
-                func_class = row[0] if row[0] else 5
-
-                if func_class == 1:
-                    # Interstate - no pedestrians
-                    row[1] = "N"  # AR_PEDEST
-                    row[2] = "Y"  # AR_AUTO
-                    row[3] = "Y"  # AR_BUS
-                    row[4] = "N"  # AR_EMERGENCY (not emergency-only)
-                    stats['no_pedestrian'] += 1
-                elif func_class == 2:
-                    # Highway - no pedestrians typically
-                    row[1] = "N"
-                    row[2] = "Y"
-                    row[3] = "Y"
-                    row[4] = "N"
-                    stats['no_pedestrian'] += 1
-                else:
-                    # All other roads - allow everything
-                    row[1] = "Y"
-                    row[2] = "Y"
-                    row[3] = "Y"
-                    row[4] = "N"
-                    stats['all_allowed'] += 1
-
-                cursor.updateRow(row)
-                stats['total'] += 1
-
-                if stats['total'] % 10000 == 0:
-                    log.info(f"    Processed {stats['total']:,} records...")
-
-        log.info(f"  Restriction field population complete")
-        log.info(f"    Total records: {stats['total']:,}")
-        log.info(f"    No pedestrian access (FUNC_CLASS 1-2): {stats['no_pedestrian']:,}")
-        log.info(f"    All modes allowed (FUNC_CLASS 3-5): {stats['all_allowed']:,}")
-
-        return stats
-
-    except Exception as e:
-        log.error(f"  Error populating restriction fields: {str(e)}")
-        raise
+    log.info("  Centerline field calculation complete")
+    log_time_stats(stats)
+    log_changed_fields(changed)
+    log.info("  Road class distribution:")
+    for road_class, cnt in sorted(class_counts.items(), key=lambda x: -x[1])[:15]:
+        log.info(f"    {road_class or '(empty)'}: {cnt:,} records -> "
+                 f"FUNC_CLASS {FUNC_CLASS_MAP.get(road_class, 5)}")
+    log.info("  Hierarchy distribution:")
+    for value, cnt in sorted(func_counts.items()):
+        if cnt > 0:
+            pct = cnt / stats['total'] * 100 if stats['total'] else 0
+            log.info(f"    FUNC_CLASS {value} ({ROAD_CLASS_MAP.get(value, 'Unknown')}): "
+                     f"{cnt:,} records ({pct:.1f}%)")
+    log.info(f"  No pedestrian access (FUNC_CLASS 1-2): {no_pedestrian:,}")
+    return stats
 
 
 def process_feature_class(fc, is_driveway=False):
     """Process a single feature class with all field calculations."""
     fc_name = os.path.basename(fc)
+    step_start = time.time()
 
     log.info("=" * 70)
     log.info(f"PROCESSING: {fc_name}")
     log.info("=" * 70)
 
-    # Get feature class info
-    record_count = get_feature_class_info(fc)
+    # Log feature class info
+    get_feature_class_info(fc)
 
-    # Check for locks before proceeding
+    # Check for locks
     check_for_locks(fc)
 
-    # Get workspace for edit session
-    # Network dataset feature classes ALWAYS require edit sessions
-    workspace = get_workspace(fc)
-    log.info(f"Workspace for edit session: {workspace}")
-
     if is_driveway:
-        # Driveways only need time fields
-        log.info("-" * 50)
         log.info("Step 1/2: Adding time fields")
-        log.info("-" * 50)
         add_fields_if_not_exist(fc, TIME_FIELDS)
 
-        log.info("-" * 50)
         log.info(f"Step 2/2: Calculating travel time ({DRIVEWAY_DEFAULT_SPEED} mph default for driveways)")
-        log.info("-" * 50)
-
-        # Start edit session for update operations
-        with arcpy.da.Editor(workspace) as editor:
-            log.info("Edit session started")
+        with edit_session(fc):
             calculate_travel_time(fc, DRIVEWAY_SPEED_FIELD, DRIVEWAY_DEFAULT_SPEED)
-            log.info("Edit session completed successfully")
     else:
-        # Full processing for centerlines
-        log.info("-" * 50)
-        log.info("Step 1/7: Adding new fields")
-        log.info("-" * 50)
+        log.info("Step 1/2: Adding new fields")
         add_fields_if_not_exist(fc, NEW_FIELDS)
         add_fields_if_not_exist(fc, TIME_FIELDS)
 
-        # Start edit session for all update operations
-        with arcpy.da.Editor(workspace) as editor:
-            log.info("Edit session started")
+        log.info("Step 2/2: Calculating all centerline fields in one pass")
+        with edit_session(fc):
+            calculate_centerline_fields(fc)
 
-            log.info("-" * 50)
-            log.info("Step 2/7: Setting default values")
-            log.info("-" * 50)
-            set_default_values(fc, NEW_FIELDS)
-
-            log.info("-" * 50)
-            log.info(f"Step 3/7: Populating FUNC_CLASS from {CLASS_FIELD} field")
-            log.info("-" * 50)
-            populate_func_class_from_class(fc, CLASS_FIELD)
-
-            log.info("-" * 50)
-            log.info("Step 4/7: Populating ROAD_CLASS")
-            log.info("-" * 50)
-            populate_road_class(fc)
-
-            log.info("-" * 50)
-            log.info("Step 5/7: Populating HIERARCHY for network routing")
-            log.info("-" * 50)
-            populate_hierarchy(fc)
-
-            log.info("-" * 50)
-            log.info("Step 6/7: Populating restriction fields")
-            log.info("-" * 50)
-            populate_restrictions_from_func_class(fc)
-
-            log.info("-" * 50)
-            log.info("Step 7/7: Calculating travel time (with hierarchy penalty)")
-            log.info("-" * 50)
-            calculate_travel_time(fc, "SPEED_LIMIT", DEFAULT_SPEED, apply_hierarchy_penalty=APPLY_HIERARCHY_PENALTY)
-
-            log.info("Edit session completed successfully")
-
-    log.info(f"Completed processing: {fc_name}")
+    log.info(f"Completed processing: {fc_name} in {time.time() - step_start:.0f} seconds")
 
 
 def process_junction_feature_class(fc):
@@ -1190,75 +995,102 @@ def compress_geodatabase(sde_conn):
             pass
 
 
-def build_field_mapping(source_fc, target_fc):
+SYSTEM_FIELDS = ['OBJECTID', 'SHAPE', 'SHAPE.STLENGTH()', 'SHAPE.STAREA()',
+                 'SHAPE_LENGTH', 'SHAPE_AREA', 'GLOBALID', 'GDB_GEOMATTR_DATA']
+
+# A refresh is refused when the source has fewer than this share of the rows
+# now in the target. A drop that big is a source problem, not a real change.
+MIN_SOURCE_SHARE = 0.5
+
+
+def common_fields(source_fc, target_fc):
     """
-    Build a field mapping that only maps common fields between source and target.
-
-    This handles the case where target has additional fields (like network routing fields)
-    that don't exist in source. Only fields present in BOTH source and target are mapped.
-
-    Args:
-        source_fc: Path to source feature class
-        target_fc: Path to target feature class
-
-    Returns:
-        arcpy.FieldMappings object with common fields mapped
+    Fields in BOTH source and target, as (source names, target names, target
+    text lengths). The target has extra routing fields the source does not;
+    those are left alone here and filled later.
     """
-    log.info(f"  Building field mapping...")
+    def usable(fc):
+        return {f.name.upper(): f for f in arcpy.ListFields(fc)
+                if f.name.upper() not in SYSTEM_FIELDS
+                and f.type not in ['OID', 'Geometry', 'GlobalID']}
 
-    # Get field names from both feature classes (excluding system fields)
-    system_fields = ['OBJECTID', 'SHAPE', 'SHAPE.STLENGTH()', 'SHAPE.STAREA()',
-                     'SHAPE_LENGTH', 'SHAPE_AREA', 'GLOBALID', 'GDB_GEOMATTR_DATA']
+    source, target = usable(source_fc), usable(target_fc)
+    shared = sorted(k for k in set(source) & set(target)
+                    if getattr(target[k], "editable", True))
+    log.info(f"    Source fields: {len(source)}")
+    log.info(f"    Target fields: {len(target)}")
+    log.info(f"    Common fields compared: {len(shared)}")
+    log.info(f"    Target-only fields (kept as they are, filled later): "
+             f"{len(set(target) - set(source))}")
+    lengths = [target[k].length if target[k].type == 'String' else None for k in shared]
+    return [source[k].name for k in shared], [target[k].name for k in shared], lengths
 
-    source_fields = {f.name.upper(): f.name for f in arcpy.ListFields(source_fc)
-                     if f.name.upper() not in system_fields and f.type not in ['OID', 'Geometry']}
-    target_fields = {f.name.upper(): f.name for f in arcpy.ListFields(target_fc)
-                     if f.name.upper() not in system_fields and f.type not in ['OID', 'Geometry']}
 
-    # Find common fields
-    common_fields = set(source_fields.keys()) & set(target_fields.keys())
+def shape_key(shape):
+    """A hashable stand-in for a geometry, to the nearest millimeter."""
+    if shape is None:
+        return None
+    if shape.type == "point":
+        point = shape.firstPoint
+        return (round(point.X, 3), round(point.Y, 3))
+    return tuple(
+        tuple((round(p.X, 3), round(p.Y, 3)) if p else None for p in part)
+        for part in shape)
 
-    log.info(f"    Source fields: {len(source_fields)}")
-    log.info(f"    Target fields: {len(target_fields)}")
-    log.info(f"    Common fields to map: {len(common_fields)}")
 
-    # Log fields that exist only in target (these will be NULL after append)
-    target_only = set(target_fields.keys()) - set(source_fields.keys())
-    if target_only:
-        log.info(f"    Target-only fields (will be NULL, populated later): {len(target_only)}")
-        for field in sorted(target_only):
-            log.debug(f"      - {target_fields[field]}")
+def value_key(value):
+    if isinstance(value, float):
+        return round(value, 6)
+    if isinstance(value, datetime):
+        return value.replace(microsecond=0)
+    return value
 
-    # Create field mappings
-    field_mappings = arcpy.FieldMappings()
 
-    for field_upper in common_fields:
-        source_field_name = source_fields[field_upper]
-        target_field_name = target_fields[field_upper]
-
-        # Create a field map for this field
-        field_map = arcpy.FieldMap()
-        field_map.addInputField(source_fc, source_field_name)
-
-        # Set output field properties to match target
-        out_field = field_map.outputField
-        out_field.name = target_field_name
-        out_field.aliasName = target_field_name
-        field_map.outputField = out_field
-
-        field_mappings.addFieldMap(field_map)
-
-    log.info(f"    Field mapping created with {field_mappings.fieldCount} fields")
-
-    return field_mappings
+def log_refresh_differences(leftover_target, to_insert, target_names):
+    """
+    Says why rows are being replaced. Each row to insert is paired with a row
+    to delete that has the same shape, and the fields that differ are counted.
+    Read-only: it changes nothing and never stops the refresh.
+    """
+    try:
+        by_shape = {}
+        for (shape, values), oids in leftover_target.items():
+            for _ in oids:
+                by_shape.setdefault(shape, []).append(values)
+        counts = {}
+        examples = {}
+        no_match = 0
+        for record in to_insert:
+            new_values = tuple(value_key(v) for v in record[1:])
+            old_rows = by_shape.get(shape_key(record[0]))
+            if not old_rows:
+                no_match += 1
+                continue
+            old_values = old_rows.pop()
+            for name, old, new in zip(target_names, old_values, new_values):
+                if old != new:
+                    counts[name] = counts.get(name, 0) + 1
+                    examples.setdefault(name, (old, new))
+        if no_match:
+            log.info(f"    Rows to insert with a new or moved shape: {no_match:,}")
+        for name, count in sorted(counts.items(), key=lambda item: -item[1])[:10]:
+            old, new = examples[name]
+            log.info(f"    {name} differs on {count:,} rows "
+                     f"(for example target {old!r}, source {new!r})")
+    except Exception as e:
+        log.warning(f"    Could not summarize the differences: {str(e)}")
 
 
 def refresh_single_feature_class(source_fc, target_fc, fc_label):
     """
-    Refresh a single target feature class from source using Delete + Append.
+    Make the target match the source, changing as few rows as possible.
 
-    Uses DeleteRows instead of TruncateTable to support versioned data.
-    Operations are performed within an edit session.
+    Source and target are read with search cursors and compared on shape and
+    every common field. Target rows that are no longer in the source are
+    deleted and source rows that are not in the target are inserted, both in
+    one edit session. Rows that did not change are not touched, so they keep
+    their calculated routing fields. If anything fails, the edit session is
+    rolled back and the target is left as it was.
 
     Args:
         source_fc: Path to source feature class (read-only connection)
@@ -1271,6 +1103,7 @@ def refresh_single_feature_class(source_fc, target_fc, fc_label):
     log.info(f"  Refreshing {fc_label}...")
     log.info(f"    Source: {source_fc}")
     log.info(f"    Target: {target_fc}")
+    step_start = time.time()
 
     try:
         # Verify source exists
@@ -1283,46 +1116,83 @@ def refresh_single_feature_class(source_fc, target_fc, fc_label):
             log.error(f"    Target feature class not found: {target_fc}")
             return False
 
-        # Get record counts
-        source_count = int(arcpy.GetCount_management(source_fc)[0])
-        target_count_before = int(arcpy.GetCount_management(target_fc)[0])
+        source_names, target_names, lengths = common_fields(source_fc, target_fc)
+        target_sr = arcpy.Describe(target_fc).spatialReference
+
+        # Read the source. Text longer than the target field is cut to fit, the
+        # same as before, and counted so it is not silent.
+        cut_counts = {}
+        source_rows = []
+        with arcpy.da.SearchCursor(source_fc, ["SHAPE@"] + source_names,
+                                   spatial_reference=target_sr) as cursor:
+            for row in cursor:
+                values = list(row[1:])
+                for i, limit in enumerate(lengths):
+                    if limit and isinstance(values[i], str) and len(values[i]) > limit:
+                        values[i] = values[i][:limit]
+                        cut_counts[target_names[i]] = cut_counts.get(target_names[i], 0) + 1
+                key = (shape_key(row[0]), tuple(value_key(v) for v in values))
+                source_rows.append((key, row[0], values))
+        source_count = len(source_rows)
         log.info(f"    Source record count: {source_count:,}")
+        for name, count in sorted(cut_counts.items()):
+            log.warning(f"    {count:,} {name} values are longer than the target "
+                        "field and were shortened to fit")
+
+        # Read the target
+        target_oids = {}
+        target_count_before = 0
+        with arcpy.da.SearchCursor(target_fc, ["OID@", "SHAPE@"] + target_names) as cursor:
+            for row in cursor:
+                key = (shape_key(row[1]), tuple(value_key(v) for v in row[2:]))
+                target_oids.setdefault(key, []).append(row[0])
+                target_count_before += 1
         log.info(f"    Target record count (before): {target_count_before:,}")
 
-        # Build field mapping (handles schema differences)
-        field_mappings = build_field_mapping(source_fc, target_fc)
+        # Validate before changing production
+        if source_count == 0:
+            log.error("    Source has 0 rows - target left untouched")
+            return False
+        if source_count < MIN_SOURCE_SHARE * target_count_before:
+            log.error(f"    Source has {source_count:,} rows and target has "
+                      f"{target_count_before:,}. That drop is too big - target left untouched")
+            return False
 
-        # Get workspace for edit session (versioned data requires edit session)
-        workspace = get_workspace(target_fc)
-        log.info(f"    Workspace: {workspace}")
+        # Work out the difference
+        to_insert = []
+        for key, shape, values in source_rows:
+            matches = target_oids.get(key)
+            if matches:
+                matches.pop()
+            else:
+                to_insert.append([shape] + values)
+        to_delete = sorted(oid for oids in target_oids.values() for oid in oids)
+        unchanged = target_count_before - len(to_delete)
+        log.info(f"    Unchanged: {unchanged:,}. To delete: {len(to_delete):,}. "
+                 f"To insert: {len(to_insert):,}")
+        log_refresh_differences(target_oids, to_insert, target_names)
 
-        # Use edit session for versioned data
-        with arcpy.da.Editor(workspace) as editor:
-            log.info(f"    Edit session started")
-
-            # Delete all rows from target (works on versioned data)
-            log.info(f"    Deleting existing rows from target...")
-            delete_start = time.time()
-            arcpy.DeleteRows_management(target_fc)
-            delete_end = time.time()
-            log.info(f"    Rows deleted in {delete_end - delete_start:.2f} seconds")
-
-            # Append from source
-            log.info(f"    Appending from source...")
-            append_start = time.time()
-
-            arcpy.Append_management(
-                inputs=source_fc,
-                target=target_fc,
-                schema_type="NO_TEST",  # Use field mapping
-                field_mapping=field_mappings
-            )
-
-            append_end = time.time()
-            append_duration = append_end - append_start
-            log.info(f"    Append completed in {append_duration:.2f} seconds")
-
-            log.info(f"    Edit session completed")
+        if not to_delete and not to_insert:
+            log.info("    Target already matches the source - nothing to write")
+        else:
+            oid_field = arcpy.Describe(target_fc).OIDFieldName
+            with edit_session(target_fc):
+                deleted = 0
+                for start in range(0, len(to_delete), 500):
+                    chunk = to_delete[start:start + 500]
+                    where = f"{oid_field} IN ({', '.join(map(str, chunk))})"
+                    with arcpy.da.UpdateCursor(target_fc, ["OID@"], where) as cursor:
+                        for _ in cursor:
+                            cursor.deleteRow()
+                            deleted += 1
+                log.info(f"    Rows deleted: {deleted:,}")
+                if deleted != len(to_delete):
+                    raise RuntimeError(f"Expected to delete {len(to_delete):,} rows, "
+                                       f"deleted {deleted:,}")
+                with arcpy.da.InsertCursor(target_fc, ["SHAPE@"] + target_names) as cursor:
+                    for record in to_insert:
+                        cursor.insertRow(record)
+                log.info(f"    Rows inserted: {len(to_insert):,}")
 
         # Verify record count
         target_count_after = int(arcpy.GetCount_management(target_fc)[0])
@@ -1331,7 +1201,8 @@ def refresh_single_feature_class(source_fc, target_fc, fc_label):
         if target_count_after != source_count:
             log.warning(f"    Record count mismatch! Source: {source_count:,}, Target: {target_count_after:,}")
         else:
-            log.info(f"    Record counts match - refresh successful")
+            log.info("    Record counts match - refresh successful")
+        log.info(f"    {fc_label} refresh took {time.time() - step_start:.0f} seconds")
 
         return True
 
@@ -1342,6 +1213,7 @@ def refresh_single_feature_class(source_fc, target_fc, fc_label):
 
     except Exception as e:
         log.error(f"    Error refreshing {fc_label}: {str(e)}")
+        log.exception("    Full traceback:")
         return False
 
 
@@ -1349,9 +1221,9 @@ def refresh_source_data():
     """
     Refresh all network dataset source feature classes from production data.
 
-    This performs a Truncate + Append operation for each feature class to get
-    fresh data from the production database before running field calculations.
-    Uses field mapping to handle schema differences (target has additional fields).
+    Each feature class is compared with production and only the rows that
+    changed are deleted or inserted, inside an edit session. Only fields found
+    in both are compared (the target has additional routing fields).
 
     Returns:
         True if all refreshes successful, False if any failed
